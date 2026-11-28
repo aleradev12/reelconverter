@@ -65,6 +65,17 @@ REELCONVERTER_TEST_DIRECTORY="/Volumes/YourExternalDisk" swift test
 
 Tests create and remove their own uniquely named directories. They cover filename collisions, concurrent saves, and the exclusive-copy fallback used on ExFAT, where hard links and exclusive renames may be unavailable.
 
+## 1.2
+
+- Added built-in agent and MCP integration backed by a local Unix socket control server inside the running app (`~/Library/Application Support/ReelConverter/control.sock`).
+- Run `/Applications/ReelConverter.app/Contents/MacOS/ReelConverter --mcp` as an MCP stdio server (`get_status`, `update_settings`, `manage_queue`, `start_conversion`, `control_conversion`), or `--cli <command> [json]` from the shell. If the app is not running yet, commands launch it in the background automatically.
+
+## 1.1
+
+- Added **Pause / Resume** and **Cancel** controls during conversion. Cancelling removes any incomplete temporary file and keeps already-finished items intact.
+- Closing the window or quitting while a conversion is active now asks for confirmation and automatically cancels FFmpeg and cleans up temporary files.
+- Added active elapsed time and estimated remaining time (`Left`) in the footer for the whole batch and on the currently converting row, plus actual conversion time (`Took`) on finished items.
+
 ## 1.0.3
 
 - The app version is always visible next to the name in the main window; hover over it to see the build number.

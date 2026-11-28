@@ -1,65 +1,86 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
-import AppKit
 
 @main
-struct ReelConverterApp: App {
-    var body: some Scene {
-        Window("ReelConverter", id: "main") { ConverterView() }
-            .windowStyle(.hiddenTitleBar)
-            .defaultSize(width: 750, height: 595)
+enum ReelConverterEntry {
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.contains("--mcp") {
+            ReelConverterMCPServer.run()
+            return
+        }
+        if args.contains("--cli") {
+            Darwin.exit(ReelConverterCLI.run(args: args))
+        }
+        ReelConverterApp.main()
     }
 }
 
-struct VideoItem: Identifiable {
-    let id = UUID()
-    let url: URL
-    var state = "Ready"
-    var progress = 0.0
-    var outputURL: URL?
+struct ReelConverterApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
+    @StateObject private var store = ConverterStore()
+
+    var body: some Scene {
+        Window("ReelConverter", id: "main") {
+            ConverterView(store: store, enableControlServer: true)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 750, height: 595)
+    }
+}
+
+@MainActor
+final class AppExitGuard {
+    static let shared = AppExitGuard()
+    var isConverting: () -> Bool = { false }
+    var cancelAll: () -> Void = {}
+
+    func confirmExit(actionLabel: String) -> Bool {
+        guard isConverting() else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Conversion in progress"
+        alert.informativeText = "Closing ReelConverter will cancel the active conversion and remove incomplete output files."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel Conversion & \(actionLabel)")
+        alert.addButton(withTitle: "Keep Converting")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        cancelAll()
+        return true
+    }
+}
+
+@MainActor
+final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        AppExitGuard.shared.confirmExit(actionLabel: "Quit") ? .terminateNow : .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppExitGuard.shared.cancelAll()
+    }
 }
 
 struct ConverterView: View {
-    @State private var videos: [VideoItem] = []
-    @State private var codec = "H.264"
+    @StateObject private var store: ConverterStore
+    private let enableControlServer: Bool
     @AppStorage("reelconverter.theme") private var themePreference = "system"
     @StateObject private var systemAppearance = SystemAppearance()
-    @State private var bitrate = "5"
-    @State private var customBitrate = ""
-    @State private var frameRate = "Original"
-    @State private var resolution = "Original"
-    @State private var speed = "1"
-    @State private var encodingPreset = "faster"
-    @State private var customFrameRate = ""
-    @State private var customResolution = ""
-    @State private var customSpeed = ""
-    @State private var keepAudio = true
-    @State private var isConverting = false
-    @State private var dependenciesAvailable = false
-    @State private var homebrewPath: String?
-    @State private var showDependencySheet = false
-    @State private var isInstallingFFmpeg = false
-    @State private var installationMessage = ""
-    @State private var installationOutput = ""
-    @State private var installerProcess: Process?
     @State private var isHovering = false
     @State private var isDropHover = false
     @State private var isDeveloperHover = false
     @State private var isConvertHover = false
-    @State private var showError = false
-    @State private var status = "Add videos to get started"
-    @State private var sourceFrameRate = "—"
-    @State private var sourceHeight = "—"
-
+    @State private var isPauseHover = false
+    @State private var isCancelHover = false
     @State private var uiScale: CGFloat = 1
+
+    @MainActor
+    init(store: ConverterStore? = nil, enableControlServer: Bool = false) {
+        _store = StateObject(wrappedValue: store ?? ConverterStore())
+        self.enableControlServer = enableControlServer
+    }
+
     private func scaled(_ value: CGFloat) -> CGFloat { value * uiScale }
-    private let codecs = ["H.264", "H.265"]
-    private let rates = ["Original", "10", "24", "25", "30", "60"]
-    private let bitrates = ["0.025", "0.1", "0.25", "0.5", "2", "5", "8", "12", "20"]
-    private let resolutions = ["Original", "2160p", "1440p", "1080p", "720p", "480p"]
-    private let encodingPresets = ["ultrafast", "faster", "fast", "medium", "slow", "veryslow"]
-    private let validEncodingPresets = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"]
-    private let speeds = ["0.5", "1", "2", "16"]
 
     var body: some View {
         GeometryReader { proxy in
@@ -90,13 +111,17 @@ struct ConverterView: View {
         .onDrop(of: [UTType.fileURL], isTargeted: $isHovering, perform: receiveDrop)
         .onAppear {
             NSApp.keyWindow?.makeFirstResponder(nil)
+            store.registerExitGuard()
+            if enableControlServer {
+                store.startControlServer()
+            }
             let arguments = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("--") }
-            addFiles(arguments.map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) })
+            store.addFiles(arguments.map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) })
         }
-        .onOpenURL { addFiles([$0]) }
-        .task { checkDependencies() }
-        .sheet(isPresented: $showDependencySheet) { dependencySheet }
-        .alert("Cannot convert", isPresented: $showError) { Button("OK", role: .cancel) {} } message: { Text(status) }
+        .onOpenURL { store.addFiles([$0]) }
+        .task { store.checkDependencies() }
+        .sheet(isPresented: $store.showDependencySheet) { dependencySheet }
+        .alert("Cannot convert", isPresented: $store.showError) { Button("OK", role: .cancel) {} } message: { Text(store.status) }
     }
 
     private var resolvedScheme: ColorScheme {
@@ -170,22 +195,22 @@ struct ConverterView: View {
     private var settingsPanel: some View {
         VStack(alignment: .leading, spacing: scaled(6)) {
             HStack(alignment: .top, spacing: scaled(12)) {
-                settingGroup("Video codec", icon: "film", values: codecs, selection: $codec, columns: 2, buttonWidth: 48, buttonHeight: 56)
+                settingGroup("Video codec", icon: "film", values: ConverterStore.codecs, selection: $store.codec, columns: 2, buttonWidth: 48, buttonHeight: 56)
                     .frame(width: scaled(120))
                 bitrateGroup.frame(width: scaled(310))
-                settingGroup("Frame rate", icon: "speedometer", values: rates, selection: $frameRate, custom: $customFrameRate, columns: 4, buttonWidth: 48) { value in
-                    value == "Original" ? (videos.count == 1 ? sourceFrameRate.replacingOccurrences(of: " fps", with: "") : "Source") : value
+                settingGroup("Frame rate", icon: "speedometer", values: ConverterStore.rates, selection: $store.frameRate, custom: $store.customFrameRate, columns: 4, buttonWidth: 48) { value in
+                    value == "Original" ? (store.videos.count == 1 ? store.sourceFrameRate.replacingOccurrences(of: " fps", with: "") : "Source") : value
                 }.frame(width: scaled(225))
                 audioGroup
             }
             HStack(alignment: .top, spacing: scaled(12)) {
-                settingGroup("Height · px", icon: "rectangle.expand.vertical", values: resolutions, selection: $resolution, custom: $customResolution, columns: 4, buttonWidth: 58) {
-                    $0 == "Original" ? sourceLabel(sourceHeight).replacingOccurrences(of: "p", with: "") : String($0.dropLast())
+                settingGroup("Height · px", icon: "rectangle.expand.vertical", values: ConverterStore.resolutions, selection: $store.resolution, custom: $store.customResolution, columns: 4, buttonWidth: 58) {
+                    $0 == "Original" ? sourceLabel(store.sourceHeight).replacingOccurrences(of: "p", with: "") : String($0.dropLast())
                 }
                     .frame(width: scaled(275))
-                settingGroup("Playback speed · ×", icon: "clock.arrow.circlepath", values: speeds, selection: $speed, custom: $customSpeed, columns: 3, buttonWidth: 48)
+                settingGroup("Playback speed · ×", icon: "clock.arrow.circlepath", values: ConverterStore.speeds, selection: $store.speed, custom: $store.customSpeed, columns: 3, buttonWidth: 48)
                     .frame(width: scaled(190))
-                settingGroup("Encoding preset", icon: "gauge.high", values: encodingPresets, selection: $encodingPreset, columns: 3, buttonWidth: 72) { value in
+                settingGroup("Encoding preset", icon: "gauge.high", values: ConverterStore.encodingPresets, selection: $store.encodingPreset, columns: 3, buttonWidth: 72) { value in
                     value == "ultrafast" ? "Ultra fast" : value == "veryslow" ? "Very slow" : value.capitalized
                 }
             }
@@ -193,23 +218,23 @@ struct ConverterView: View {
     }
 
     private var audioGroup: some View {
-        Button { NSApp.keyWindow?.makeFirstResponder(nil); keepAudio.toggle() } label: {
+        Button { NSApp.keyWindow?.makeFirstResponder(nil); store.keepAudio.toggle() } label: {
             HStack(spacing: scaled(5)) {
-                Image(systemName: keepAudio ? "checkmark.circle.fill" : "circle")
-                Text(keepAudio ? "On" : "Off")
+                Image(systemName: store.keepAudio ? "checkmark.circle.fill" : "circle")
+                Text(store.keepAudio ? "On" : "Off")
             }
             .font(.system(size: scaled(12), weight: .medium))
             .frame(maxWidth: .infinity).frame(height: scaled(56))
-            .background(keepAudio ? selectedSurface : buttonSurface)
+            .background(store.keepAudio ? selectedSurface : buttonSurface)
             .clipShape(RoundedRectangle(cornerRadius: scaled(5)))
         }
         .buttonStyle(.plain).modifier(SettingHover())
-        .accessibilityLabel("Keep audio").accessibilityValue(keepAudio ? "On" : "Off")
+        .accessibilityLabel("Keep audio").accessibilityValue(store.keepAudio ? "On" : "Off")
         .help("Keep audio in the converted video")
         .configFrame("Audio", icon: "speaker.wave.2", height: 82, scale: uiScale)
     }
 
-    private func sourceLabel(_ value: String) -> String { videos.count == 1 ? value : "Source" }
+    private func sourceLabel(_ value: String) -> String { store.videos.count == 1 ? value : "Source" }
 
     private func settingGroup(_ name: String, icon: String, values: [String], selection: Binding<String>, custom: Binding<String>? = nil, columns: Int, buttonWidth: CGFloat, buttonHeight: CGFloat = 26, title: @escaping (String) -> String = { $0 }) -> some View {
         FlowButtons(scale: uiScale, columns: columns, hasCustom: custom != nil) {
@@ -238,22 +263,22 @@ struct ConverterView: View {
 
     private var bitrateGroup: some View {
         FlowButtons(scale: uiScale, columns: 6, hasCustom: true, spacing: 3) {
-            ForEach(bitrates, id: \.self) { value in
-                Button { NSApp.keyWindow?.makeFirstResponder(nil); bitrate = value } label: {
+            ForEach(ConverterStore.bitrates, id: \.self) { value in
+                Button { NSApp.keyWindow?.makeFirstResponder(nil); store.bitrate = value } label: {
                     Text(value).font(.system(size: scaled(14.4), weight: .medium))
                         .minimumScaleFactor(0.85).lineLimit(1)
                         .frame(minWidth: scaled(42), maxWidth: .infinity).frame(height: scaled(26))
-                        .background(bitrate == value ? selectedSurface : buttonSurface)
+                        .background(store.bitrate == value ? selectedSurface : buttonSurface)
                         .clipShape(RoundedRectangle(cornerRadius: scaled(5)))
                 }.buttonStyle(.plain).modifier(SettingHover())
             }
-            StableInput(text: $customBitrate, scale: uiScale) {
-                if !customBitrate.isEmpty { bitrate = customBitrate }
+            StableInput(text: $store.customBitrate, scale: uiScale) {
+                if !store.customBitrate.isEmpty { store.bitrate = store.customBitrate }
             }
             .frame(minWidth: scaled(74), maxWidth: .infinity).frame(height: scaled(26))
             .padding(.horizontal, scaled(6)).background(buttonSurface)
             .clipShape(RoundedRectangle(cornerRadius: scaled(5)))
-            .onChange(of: customBitrate) { value in if !value.isEmpty { bitrate = value } }
+            .onChange(of: store.customBitrate) { value in if !value.isEmpty { store.bitrate = value } }
             .help("Custom bitrate in Mbps")
         }
         .configFrame("Bitrate · Mbps", icon: "waveform.path", height: 82, scale: uiScale)
@@ -263,12 +288,19 @@ struct ConverterView: View {
         VStack(alignment: .leading, spacing: scaled(10)) {
             HStack {
                 Text("Files").font(.system(size: scaled(20), weight: .semibold))
-                Text("\(videos.count)").font(.system(size: scaled(12))).foregroundStyle(ink(0.4))
+                Text("\(store.videos.count)").font(.system(size: scaled(12))).foregroundStyle(ink(0.4))
                 Spacer()
-                Button("Clear queue") { videos.removeAll(); status = "Queue cleared" }.buttonStyle(.plain).font(.system(size: scaled(11))).foregroundStyle(ink(0.6)).padding(scaled(6)).modifier(SettingHover()).disabled(videos.isEmpty || isConverting)
-                Button { pickFiles() } label: { Image(systemName: "plus").font(.system(size: scaled(12), weight: .semibold)).frame(width: scaled(30), height: scaled(30)).background(ink(0.07)).clipShape(RoundedRectangle(cornerRadius: scaled(6))) }.buttonStyle(.plain).modifier(SettingHover()).help("Add videos")
+                Button("Clear queue") { store.clearQueue() }
+                    .buttonStyle(.plain).font(.system(size: scaled(11))).foregroundStyle(ink(0.6))
+                    .padding(scaled(6)).modifier(SettingHover())
+                    .disabled(store.videos.isEmpty || store.isConverting)
+                Button { pickFiles() } label: {
+                    Image(systemName: "plus").font(.system(size: scaled(12), weight: .semibold))
+                        .frame(width: scaled(30), height: scaled(30)).background(ink(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: scaled(6)))
+                }.buttonStyle(.plain).modifier(SettingHover()).help("Add videos")
             }
-            if videos.isEmpty { dropZone.frame(maxHeight: .infinity) }
+            if store.videos.isEmpty { dropZone.frame(maxHeight: .infinity) }
             else {
                 ScrollView { fileList.padding(.bottom, scaled(8)) }
                     .scrollIndicators(.hidden)
@@ -292,47 +324,135 @@ struct ConverterView: View {
 
     private var fileList: some View {
         VStack(spacing: scaled(0)) {
-            ForEach(videos.indices, id: \.self) { index in
+            ForEach(Array(store.videos.enumerated()), id: \.element.id) { index, item in
                 HStack(spacing: scaled(12)) {
                     Image(systemName: "play.rectangle").font(.system(size: scaled(18))).foregroundStyle(Color(red: 0.95, green: 0.49, blue: 0.35))
                     VStack(alignment: .leading, spacing: scaled(5)) {
-                        Text(videos[index].url.lastPathComponent).font(.system(size: scaled(13), weight: .medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        Text("Original · \(formattedSize(videos[index].url))").font(.system(size: scaled(11))).foregroundStyle(ink(0.45))
-                        if let output = videos[index].outputURL {
+                        Text(item.url.lastPathComponent).font(.system(size: scaled(13), weight: .medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        Text(originalMetadataLine(for: item))
+                            .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(ink(0.45))
+                        if let output = item.outputURL {
                             HStack(spacing: scaled(6)) {
                                 Text(output.lastPathComponent).font(.system(size: scaled(12), weight: .medium)).lineLimit(1).truncationMode(.middle)
                                 Button { revealInFinder(output) } label: { Image(systemName: "folder.badge.plus").font(.system(size: scaled(13))).frame(width: scaled(24), height: scaled(24)) }.buttonStyle(.plain).modifier(FolderHover()).help("Reveal converted video in Finder")
                             }
-                            Text("Converted · \(formattedSize(output))").font(.system(size: scaled(11))).foregroundStyle(ink(0.45))
-                        } else if isConverting && videos[index].progress > 0 {
-                            ProgressView(value: videos[index].progress).tint(Color(red: 0.95, green: 0.49, blue: 0.35)).frame(maxWidth: 200)
-                        } else { Text(videos[index].state).font(.system(size: scaled(11))).foregroundStyle(ink(0.4)) }
+                            Text(convertedMetadataLine(for: item, output: output))
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(ink(0.45))
+                        } else if item.state == "Converting…" || item.state == "Paused" {
+                            ProgressView(value: item.progress).tint(Color(red: 0.95, green: 0.49, blue: 0.35)).frame(maxWidth: scaled(220))
+                            Text(activeItemTimingLine(for: item))
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
+                        } else {
+                            Text(inactiveItemStatusLine(for: item))
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(ink(0.45))
+                        }
                     }
                     Spacer(minLength: 8)
-                    Button { revealInFinder(videos[index].url) } label: { Image(systemName: "folder").font(.system(size: scaled(15))).frame(width: scaled(34), height: scaled(34)) }.buttonStyle(.plain).modifier(FolderHover()).help("Reveal original in Finder")
-                    if !isConverting { Button { videos.remove(at: index) } label: { Image(systemName: "xmark").font(.system(size: scaled(10))).padding(scaled(8)) }.buttonStyle(.plain).foregroundStyle(ink(0.4)) }
+                    Button { revealInFinder(item.url) } label: { Image(systemName: "folder").font(.system(size: scaled(15))).frame(width: scaled(34), height: scaled(34)) }.buttonStyle(.plain).modifier(FolderHover()).help("Reveal original in Finder")
+                    if !store.isConverting {
+                        Button { store.removeVideo(at: index) } label: {
+                            Image(systemName: "xmark").font(.system(size: scaled(10))).padding(scaled(8))
+                        }.buttonStyle(.plain).foregroundStyle(ink(0.4))
+                    }
                 }.padding(.horizontal, scaled(14)).padding(.vertical, scaled(12))
-                if index != videos.count - 1 { Divider().overlay(ink(0.07)) }
+                if index != store.videos.count - 1 { Divider().overlay(ink(0.07)) }
             }
         }.background(faintSurface).clipShape(RoundedRectangle(cornerRadius: scaled(9)))
     }
 
+    private func originalMetadataLine(for item: VideoItem) -> String {
+        if let duration = item.sourceDuration, duration > 0 {
+            return "Original · \(store.formattedSize(item.url)) · \(ConversionTiming.format(duration))"
+        }
+        return "Original · \(store.formattedSize(item.url))"
+    }
+
+    private func convertedMetadataLine(for item: VideoItem, output: URL) -> String {
+        if let elapsed = item.conversionElapsed {
+            return "Converted · \(store.formattedSize(output)) · Took \(ConversionTiming.format(elapsed))"
+        }
+        return "Converted · \(store.formattedSize(output))"
+    }
+
+    private func activeItemTimingLine(for item: VideoItem) -> String {
+        let prefix = item.state == "Paused" ? "Paused · " : ""
+        let elapsedText = "Elapsed \(ConversionTiming.format(item.conversionElapsed ?? 0))"
+        let remainingText = item.conversionRemaining.map { "~\(ConversionTiming.format($0))" } ?? "—"
+        return "\(prefix)\(elapsedText) · Left \(remainingText)"
+    }
+
+    private func inactiveItemStatusLine(for item: VideoItem) -> String {
+        if item.state == "Cancelled", let elapsed = item.conversionElapsed {
+            return "Cancelled · \(ConversionTiming.format(elapsed))"
+        }
+        return item.state
+    }
+
     private var footer: some View {
-        HStack {
-            Spacer()
-            Button(action: startConversion) {
-                HStack(spacing: scaled(10)) {
-                    if isConverting { ProgressView().controlSize(.small).tint(primaryText) }
-                    Text(isConverting ? "Converting…" : "Convert").font(.system(size: scaled(14), weight: .semibold))
-                }.padding(.horizontal, scaled(25)).frame(height: scaled(48))
-                    .background(convertButtonColor)
-                    .clipShape(RoundedRectangle(cornerRadius: scaled(9)))
-                    .shadow(color: isConvertHover && !videos.isEmpty && !isConverting ? Color(red: 0.95, green: 0.36, blue: 0.25).opacity(0.34) : .clear, radius: scaled(8), y: scaled(2))
-            }.buttonStyle(.plain)
-                .onHover { isConvertHover = $0 }
-                .help(videos.isEmpty ? "Add videos to enable conversion" : "Convert queued videos")
-                .disabled(videos.isEmpty || isConverting || !dependenciesAvailable)
-            Spacer()
+        Group {
+            if store.isConverting {
+                HStack(spacing: scaled(14)) {
+                    VStack(alignment: .leading, spacing: scaled(5)) {
+                        HStack(spacing: scaled(8)) {
+                            Text("\(store.isPaused ? "Paused" : "Converting") · \(min(store.runCompletedCount + 1, max(1, store.runTotalCount))) of \(max(1, store.runTotalCount))")
+                                .font(.system(size: scaled(12), weight: .semibold))
+                            Text("Elapsed \(ConversionTiming.format(store.batchElapsed))")
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
+                            Text("· Left \(store.batchRemaining.map { "~\(ConversionTiming.format($0))" } ?? "—")")
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
+                        }
+                        ProgressView(value: store.batchProgress)
+                            .tint(Color(red: 0.95, green: 0.49, blue: 0.35))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: scaled(8)) {
+                        Button { store.togglePause() } label: {
+                            Label(store.isPaused ? "Resume" : "Pause", systemImage: store.isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: scaled(13), weight: .semibold))
+                                .padding(.horizontal, scaled(16)).frame(height: scaled(40))
+                                .background(store.isPaused ? pauseResumeButtonColor : footerSecondaryButtonColor(hover: isPauseHover))
+                                .clipShape(RoundedRectangle(cornerRadius: scaled(8)))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { isPauseHover = $0 }
+                        .help(store.isPaused ? "Resume conversion" : "Pause conversion")
+
+                        Button { store.cancelConversion() } label: {
+                            Label("Cancel", systemImage: "xmark")
+                                .font(.system(size: scaled(13), weight: .semibold))
+                                .padding(.horizontal, scaled(16)).frame(height: scaled(40))
+                                .background(footerSecondaryButtonColor(hover: isCancelHover))
+                                .clipShape(RoundedRectangle(cornerRadius: scaled(8)))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { isCancelHover = $0 }
+                        .help("Cancel conversion")
+                    }
+                }
+            } else {
+                ZStack {
+                    if let summary = store.lastBatchSummary {
+                        HStack {
+                            Text(summary)
+                                .font(.system(size: scaled(11), weight: .medium)).monospacedDigit()
+                                .foregroundStyle(secondaryText)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                    }
+                    Button { store.startConversion() } label: {
+                        Text("Convert").font(.system(size: scaled(14), weight: .semibold))
+                            .padding(.horizontal, scaled(25)).frame(height: scaled(48))
+                            .background(convertButtonColor)
+                            .clipShape(RoundedRectangle(cornerRadius: scaled(9)))
+                            .shadow(color: isConvertHover && !store.videos.isEmpty ? Color(red: 0.95, green: 0.36, blue: 0.25).opacity(0.34) : .clear, radius: scaled(8), y: scaled(2))
+                    }.buttonStyle(.plain)
+                        .onHover { isConvertHover = $0 }
+                        .help(store.videos.isEmpty ? "Add videos to enable conversion" : "Convert queued videos")
+                        .disabled(store.videos.isEmpty || !store.dependenciesAvailable)
+                }
+            }
         }
         .padding(.horizontal, scaled(24)).padding(.top, scaled(10)).padding(.bottom, scaled(8))
         .background {
@@ -346,41 +466,41 @@ struct ConverterView: View {
 
     private var dependencySheet: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label(dependenciesAvailable ? "FFmpeg ready" : "FFmpeg required", systemImage: "film.stack")
+            Label(store.dependenciesAvailable ? "FFmpeg ready" : "FFmpeg required", systemImage: "film.stack")
                 .font(.system(size: 20, weight: .semibold))
-            Text(dependenciesAvailable
+            Text(store.dependenciesAvailable
                  ? "FFmpeg works, but Homebrew reported an installation error. You can still convert videos."
                  : "ReelConverter needs FFmpeg and ffprobe. One or both are missing or cannot run on this Mac.")
                 .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            if let homebrewPath {
-                if isInstallingFFmpeg {
+            if let homebrewPath = store.homebrewPath {
+                if store.isInstallingFFmpeg {
                     ProgressView()
-                    Text(installationMessage).font(.system(size: 12, weight: .medium))
+                    Text(store.installationMessage).font(.system(size: 12, weight: .medium))
                 } else {
-                    if !dependenciesAvailable {
-                        Button(action: installFFmpeg) {
+                    if !store.dependenciesAvailable {
+                        Button { store.installFFmpeg() } label: {
                             Label("Install FFmpeg", systemImage: "arrow.down.circle.fill")
                                 .frame(maxWidth: .infinity).frame(height: 40)
                         }.buttonStyle(.borderedProminent).tint(Color(red: 0.88, green: 0.32, blue: 0.21))
                         Text("Runs `brew install --yes ffmpeg` using Homebrew at \(homebrewPath).")
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
-                    if !installationMessage.isEmpty && installationMessage != "FFmpeg is ready." {
-                        Text(installationMessage).font(.system(size: 11)).foregroundStyle(.orange)
+                    if !store.installationMessage.isEmpty && store.installationMessage != "FFmpeg is ready." {
+                        Text(store.installationMessage).font(.system(size: 11)).foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if !installationOutput.isEmpty {
+                if !store.installationOutput.isEmpty {
                     ScrollView {
-                        Text(installationOutput)
+                        Text(store.installationOutput)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(maxHeight: 120)
                     Button("Copy Homebrew log") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(installationOutput, forType: .string)
+                        NSPasteboard.general.setString(store.installationOutput, forType: .string)
                     }.buttonStyle(.plain)
                 }
             } else {
@@ -394,7 +514,7 @@ struct ConverterView: View {
 
             HStack {
                 Spacer()
-                Button(isInstallingFFmpeg ? "Continue in background" : "Later") { showDependencySheet = false }
+                Button(store.isInstallingFFmpeg ? "Continue in background" : "Later") { store.showDependencySheet = false }
                     .buttonStyle(.plain)
             }
         }
@@ -403,242 +523,30 @@ struct ConverterView: View {
     }
 
     private var convertButtonColor: Color {
-        if videos.isEmpty || isConverting { return ink(0.12) }
+        if store.videos.isEmpty { return ink(0.12) }
         return isConvertHover ? Color(red: 0.98, green: 0.43, blue: 0.31) : Color(red: 0.88, green: 0.32, blue: 0.21)
     }
 
-    private func checkDependencies() {
-        homebrewPath = Self.findHomebrew()
-        dependenciesAvailable = Self.findFFmpeg() != nil && Self.findFFprobe() != nil
-        if dependenciesAvailable {
-            showDependencySheet = false
-            installationMessage = "FFmpeg is ready."
-        } else {
-            showDependencySheet = true
-        }
+    private var pauseResumeButtonColor: Color {
+        isPauseHover ? Color(red: 0.98, green: 0.43, blue: 0.31) : Color(red: 0.88, green: 0.32, blue: 0.21)
     }
 
-    private func installFFmpeg() {
-        guard let homebrewPath else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: homebrewPath)
-        // The user explicitly requested installation; a GUI process has no terminal to answer Homebrew's prompt.
-        process.arguments = ["install", "--yes", "ffmpeg"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        installationOutput = ""
-        installationMessage = "Installing FFmpeg with Homebrew…"
-        isInstallingFFmpeg = true
-        installerProcess = process
-
-        let outputState = $installationOutput
-        let messageState = $installationMessage
-        let installingState = $isInstallingFFmpeg
-        let processState = $installerProcess
-        let availabilityState = $dependenciesAvailable
-        let sheetState = $showDependencySheet
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
-            let text = String(decoding: data, as: UTF8.self)
-            DispatchQueue.main.async {
-                outputState.wrappedValue = String((outputState.wrappedValue + text).suffix(16_000))
-            }
-        }
-        process.terminationHandler = { finishedProcess in
-            pipe.fileHandleForReading.readabilityHandler = nil
-            let succeeded = finishedProcess.terminationStatus == 0
-            let toolsAvailable = Self.findFFmpeg() != nil && Self.findFFprobe() != nil
-            let exitMessage = "Homebrew could not install FFmpeg (exit code \(finishedProcess.terminationStatus))."
-            DispatchQueue.main.async {
-                processState.wrappedValue = nil
-                installingState.wrappedValue = false
-                availabilityState.wrappedValue = toolsAvailable
-                if succeeded && toolsAvailable {
-                    messageState.wrappedValue = "FFmpeg is ready."
-                    sheetState.wrappedValue = false
-                } else {
-                    let log = outputState.wrappedValue.lowercased()
-                    if toolsAvailable {
-                        messageState.wrappedValue = "FFmpeg works despite the Homebrew error. Review the log if you need to fix Homebrew."
-                    } else if !succeeded && log.contains("could not symlink") && log.contains("sdl2") {
-                        messageState.wrappedValue = "Homebrew found an SDL2 link conflict. If you do not need the old SDL2 links, run `brew unlink sdl2` in Terminal and retry. Otherwise, review the log before changing your setup."
-                    } else {
-                        messageState.wrappedValue = succeeded
-                            ? "Installation finished, but ffmpeg or ffprobe still cannot run. Check your Homebrew installation."
-                            : exitMessage
-                    }
-                    sheetState.wrappedValue = true
-                }
-            }
-        }
-        do {
-            try process.run()
-        } catch {
-            isInstallingFFmpeg = false
-            installerProcess = nil
-            installationMessage = "Could not start Homebrew: \(error.localizedDescription)"
-        }
+    private func footerSecondaryButtonColor(hover: Bool) -> Color {
+        hover ? selectedSurface : buttonSurface
     }
 
     private func pickFiles() {
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
-        if panel.runModal() == .OK { addFiles(panel.urls) }
+        if panel.runModal() == .OK { store.addFiles(panel.urls) }
     }
 
     private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
-        for provider in providers { _ = provider.loadObject(ofClass: URL.self) { url, _ in if let url { DispatchQueue.main.async { addFiles([url]) } } } }
+        for provider in providers { _ = provider.loadObject(ofClass: URL.self) { url, _ in if let url { DispatchQueue.main.async { store.addFiles([url]) } } } }
         return true
     }
 
-    private func addFiles(_ urls: [URL]) {
-        let existing = Set(videos.map { $0.url.standardizedFileURL })
-        videos.append(contentsOf: urls.filter { !existing.contains($0.standardizedFileURL) && $0.isFileURL }.map { VideoItem(url: $0) })
-        status = videos.isEmpty ? "Add videos to get started" : "Output files will be saved next to the originals"
-        if let first = videos.first { probeSource(first.url) }
-    }
-
-    private func probeSource(_ url: URL) {
-        guard let ffprobe = Self.findFFprobe() else { return }
-        let process = Process(); process.executableURL = URL(fileURLWithPath: ffprobe)
-        process.arguments = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate", "-of", "default=noprint_wrappers=1", url.path]
-        let pipe = Pipe(); process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
-        do {
-            try process.run(); let data = pipe.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            var fields: [String: String] = [:]
-            for line in text.split(separator: "\n") {
-                let pair = line.split(separator: "=", maxSplits: 1).map(String.init)
-                if pair.count == 2 { fields[pair[0]] = pair[1] }
-            }
-            if let height = fields["height"] { sourceHeight = "\(height)p" }
-            if let fps = fields["avg_frame_rate"] {
-                let pair = fps.split(separator: "/").compactMap { Double($0) }
-                if pair.count == 2, pair[1] != 0 { sourceFrameRate = "\(Int((pair[0] / pair[1]).rounded())) fps" }
-            }
-        } catch { }
-    }
-
-    private func startConversion() {
-        guard let ffmpeg = Self.findFFmpeg() else { status = "FFmpeg is missing or cannot run. Check with: ffmpeg -version"; showError = true; return }
-        guard let mbps = Double(bitrate), mbps.isFinite, mbps > 0, mbps <= 10000 else { status = "Enter a valid bitrate in Mbps"; showError = true; return }
-        if frameRate != "Original" {
-            guard let fps = Double(frameRate), fps.isFinite, fps > 0, fps <= 240 else { status = "Frame rate must be between 0 and 240 fps"; showError = true; return }
-        }
-        if resolution != "Original" {
-            let heightText = resolution.hasSuffix("p") ? String(resolution.dropLast()) : resolution
-            guard let height = Int(heightText), height >= 16, height <= 8192 else { status = "Height must be between 16 and 8192 pixels"; showError = true; return }
-        }
-        guard let playback = Double(speed), playback.isFinite, playback >= 0.1, playback <= 100 else { status = "Playback speed must be between 0.1× and 100×"; showError = true; return }
-        guard validEncodingPresets.contains(encodingPreset) else { status = "Choose a valid FFmpeg encoding preset"; showError = true; return }
-        isConverting = true
-        Task { @MainActor in
-            for index in videos.indices {
-                videos[index].state = "Converting…"
-                do {
-                    let output = try await convert(videos[index].url, ffmpeg: ffmpeg, mbps: mbps, index: index)
-                    videos[index].outputURL = output; videos[index].state = "Done"; videos[index].progress = 1
-                } catch { videos[index].state = "Error"; status = error.localizedDescription; showError = true }
-            }
-            isConverting = false
-            if videos.allSatisfy({ $0.state == "Done" }) { status = "Done · output saved next to the source files" }
-        }
-    }
-
-    private func convert(_ input: URL, ffmpeg: String, mbps: Double, index: Int) async throws -> URL {
-        let codecTag = codec == "H.265" ? "h265" : "h264"
-        let rateTag = frameRate == "Original" ? "source" : "\(frameRate)fps"
-        let sizeTag = resolution == "Original" ? "source" : (resolution.hasSuffix("p") ? resolution : "\(resolution)p")
-        let output = input.deletingLastPathComponent().appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_\(codecTag)_\(bitrate)Mbps_\(rateTag)_\(sizeTag)_\(speed)x_\(encodingPreset).mp4")
-        // Encode beside the source, but never let FFmpeg overwrite an earlier conversion.
-        let temporary = output.deletingLastPathComponent().appendingPathComponent(".reelconverter-\(UUID().uuidString).mp4")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        var args = ["-n", "-i", input.path, "-c:v", codec == "H.265" ? "libx265" : "libx264", "-preset", encodingPreset, "-b:v", "\(Int(mbps * 1000))k", "-maxrate", "\(Int(mbps * 1250))k", "-bufsize", "\(Int(mbps * 2000))k"]
-        if codec == "H.265" { args += ["-tag:v", "hvc1"] }
-        if frameRate != "Original" { args += ["-r", frameRate] }
-        var filters: [String] = []
-        if resolution != "Original" {
-            let height = resolution.hasSuffix("p") ? String(resolution.dropLast()) : resolution
-            filters.append("scale=-2:\(height)")
-        }
-        if speed != "1" { filters.append("setpts=PTS/\(speed)") }
-        if !filters.isEmpty { args += ["-vf", filters.joined(separator: ",")] }
-        if keepAudio { args += ["-filter:a", audioTempoFilter(Double(speed) ?? 1), "-c:a", "aac", "-b:a", "192k"] } else { args += ["-an"] }
-        args += ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", temporary.path]
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let process = Process(); process.executableURL = URL(fileURLWithPath: ffmpeg); process.arguments = args
-            let pipe = Pipe(); process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
-            do {
-                try process.run()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let handle = pipe.fileHandleForReading
-                    while true {
-                        guard let data = try? handle.read(upToCount: 4096), !data.isEmpty else { break }
-                        if let text = String(data: data, encoding: .utf8), let line = text.split(separator: "\n").first(where: { $0.hasPrefix("out_time_ms=") }), let micros = Double(line.dropFirst(12)) {
-                            DispatchQueue.main.async { if index < self.videos.count { self.videos[index].progress = min(0.92, 0.15 + micros / 1_000_000_000) } }
-                        }
-                    }
-                    process.waitUntilExit()
-                    DispatchQueue.main.async {
-                        if process.terminationStatus == 0 { continuation.resume() }
-                        else { continuation.resume(throwing: ConversionError.message("FFmpeg could not process \(input.lastPathComponent)")) }
-                    }
-                }
-            } catch { continuation.resume(throwing: error) }
-        }
-        return try OutputFile.publish(temporary: temporary, output: output)
-    }
-
-    private func audioTempoFilter(_ speed: Double) -> String {
-        var remaining = speed; var stages: [String] = []
-        while remaining > 2 { stages.append("atempo=2"); remaining /= 2 }
-        while remaining < 0.5 { stages.append("atempo=0.5"); remaining /= 0.5 }
-        stages.append("atempo=\(remaining)"); return stages.joined(separator: ",")
-    }
-
-    private func formattedSize(_ url: URL) -> String {
-        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    }
-
     private func revealInFinder(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-    private static func findHomebrew() -> String? {
-        executablePaths(named: "brew").first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-    private static func findFFmpeg() -> String? {
-        executablePaths(named: "ffmpeg").first(where: runsSuccessfully)
-    }
-    private static func findFFprobe() -> String? {
-        executablePaths(named: "ffprobe").first(where: runsSuccessfully)
-    }
-    private static func runsSuccessfully(_ path: String) -> Bool {
-        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["-version"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
-        do {
-            try process.run()
-            guard finished.wait(timeout: .now() + 3) == .success else {
-                if process.isRunning { process.terminate() }
-                return false
-            }
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-    private static func executablePaths(named name: String) -> [String] {
-        let standard = ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/usr/bin/\(name)"]
-        let fromPath = (ProcessInfo.processInfo.environment["PATH"] ?? "")
-            .split(separator: ":").map { String($0) + "/\(name)" }
-        return standard + fromPath
-    }
 }
 
 private struct ConfigFrame: ViewModifier {
@@ -810,12 +718,18 @@ struct WindowAspectRatio: NSViewRepresentable {
         DispatchQueue.main.async { context.coordinator.attach(to: view.window) }
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, NSWindowDelegate {
         private weak var attachedWindow: NSWindow?
+        private weak var upstreamDelegate: NSWindowDelegate?
         private var resizeObserver: NSObjectProtocol?
 
         func attach(to window: NSWindow?) {
-            guard let window, attachedWindow !== window else { return }
+            guard let window else { return }
+            if window.delegate !== self {
+                upstreamDelegate = window.delegate
+                window.delegate = self
+            }
+            guard attachedWindow !== window else { return }
             attachedWindow = window
             window.contentAspectRatio = NSSize(width: 820, height: 650)
             enforceMinimum(on: window)
@@ -838,6 +752,29 @@ struct WindowAspectRatio: NSViewRepresentable {
                 }
             }
             window.makeFirstResponder(nil)
+        }
+
+        @MainActor
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            guard AppExitGuard.shared.confirmExit(actionLabel: "Close") else { return false }
+            return upstreamDelegate?.windowShouldClose?(sender) ?? true
+        }
+
+        @MainActor
+        func windowWillClose(_ notification: Notification) {
+            AppExitGuard.shared.cancelAll()
+            upstreamDelegate?.windowWillClose?(notification)
+        }
+
+        override func responds(to aSelector: Selector!) -> Bool {
+            super.responds(to: aSelector) || (upstreamDelegate?.responds(to: aSelector) ?? false)
+        }
+
+        override func forwardingTarget(for aSelector: Selector!) -> Any? {
+            if let upstreamDelegate, upstreamDelegate.responds(to: aSelector) {
+                return upstreamDelegate
+            }
+            return super.forwardingTarget(for: aSelector)
         }
 
         private func enforceMinimum(on window: NSWindow) {
