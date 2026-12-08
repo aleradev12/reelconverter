@@ -10,13 +10,20 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Test output publication and appearance
+      - name: Run tests
         run: swift test
-      - name: Build release app and ZIP
+      - name: Build release app, DMG, and ZIP
         run: ./scripts/package-release.sh
-      - name: Verify app bundle
-        run: codesign --verify --deep --strict dist/ReelConverter.app
+      - name: Verify bundle signature and release checksums
+        run: |
+          codesign --verify --deep --strict dist/ReelConverter.app
+          cd dist
+          shasum -a 256 -c SHA256SUMS
+          hdiutil verify *.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: reelconverter-unsigned-${{ runner.arch }}
-          path: dist/*.zip
+          name: reelconverter-adhoc-${{ runner.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS

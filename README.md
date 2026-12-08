@@ -17,7 +17,7 @@ ReelConverter is intentionally simple. It was made to compress screen recordings
 
 ## Install
 
-**Requires macOS 13 or later.** Download a ZIP for your Mac's architecture from [GitHub Releases](https://github.com/aleradev12/reelconverter/releases), unzip it, and move `ReelConverter.app` to Applications. Check the assets listed on the release page for supported architectures.
+**Requires macOS 13 or later.** On an Apple silicon Mac, download the `.dmg` from [GitHub Releases](https://github.com/aleradev12/reelconverter/releases/latest). Open it, drag **ReelConverter** onto **Applications**, then eject the disk image. A `.zip` is also available if you prefer to unzip the app and move it to Applications yourself.
 
 Alternatively, install with [Homebrew](https://brew.sh/) on an Apple silicon Mac:
 
@@ -67,6 +67,10 @@ REELCONVERTER_TEST_DIRECTORY="/Volumes/YourExternalDisk" swift test
 ```
 
 Tests create and remove their own uniquely named directories. They cover filename collisions, concurrent saves, and the exclusive-copy fallback used on ExFAT, where hard links and exclusive renames may be unavailable.
+
+## 1.3.1
+
+- Added a DMG installer. Open the disk image and drag ReelConverter into Applications. The ZIP is still available.
 
 ## 1.3
 
