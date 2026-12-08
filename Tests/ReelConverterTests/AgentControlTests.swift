@@ -29,7 +29,8 @@ final class AgentControlTests: XCTestCase {
             "resolution": "720",
             "speed": "1.5",
             "encodingPreset": "medium",
-            "keepAudio": false
+            "keepAudio": false,
+            "resourceMode": "quiet"
         ])
         XCTAssertTrue(okResult.ok)
         XCTAssertEqual(store.codec, "H.265")
@@ -41,14 +42,23 @@ final class AgentControlTests: XCTestCase {
         XCTAssertEqual(store.customSpeed, "1.5")
         XCTAssertEqual(store.encodingPreset, "medium")
         XCTAssertFalse(store.keepAudio)
+        XCTAssertEqual(store.resourceMode, .quiet)
 
         let badResult = await store.handleCommand("update_settings", params: [
             "bitrate": "-5",
-            "codec": "H.264"
+            "codec": "H.264",
+            "resourceMode": "full"
         ])
         XCTAssertFalse(badResult.ok)
         XCTAssertEqual(store.codec, "H.265")
         XCTAssertEqual(store.bitrate, "2.5")
+        XCTAssertEqual(store.resourceMode, .quiet)
+
+        let badMode = await store.handleCommand("update_settings", params: [
+            "resourceMode": "turbo"
+        ])
+        XCTAssertFalse(badMode.ok)
+        XCTAssertEqual(store.resourceMode, .quiet)
     }
 
     @MainActor

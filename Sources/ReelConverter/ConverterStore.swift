@@ -8,6 +8,7 @@ struct VideoItem: Identifiable {
     var state = "Ready"
     var progress = 0.0
     var outputURL: URL?
+    var isOriginalTrashed = false
     var sourceDuration: Double?
     var conversionElapsed: TimeInterval?
     var conversionRemaining: TimeInterval?
@@ -31,6 +32,7 @@ final class ConverterStore: ObservableObject {
     @Published var resolution = "Original"
     @Published var speed = "1"
     @Published var encodingPreset = "faster"
+    @Published var resourceMode: ResourceMode = .full
     @Published var customFrameRate = ""
     @Published var customResolution = ""
     @Published var customSpeed = ""
@@ -53,11 +55,11 @@ final class ConverterStore: ObservableObject {
     @Published var status = "Add videos to get started"
     @Published var sourceFrameRate = "—"
     @Published var sourceHeight = "—"
+    @Published private var runVideoIDs: [UUID] = []
 
     let processControl = ProcessControl()
     private var batchClock = ActiveClock()
     private var itemClock = ActiveClock()
-    private var preExistingDoneIDs: Set<UUID> = []
     private var activeConversionSpeed = 1.0
     private var activeVideoID: UUID?
     private var tickerTask: Task<Void, Never>?
@@ -171,14 +173,29 @@ final class ConverterStore: ObservableObject {
         showDependencySheet = false
     }
 
+    var hasConvertibleVideos: Bool { videos.contains { !$0.isOriginalTrashed } }
+
     func addFiles(_ urls: [URL]) {
-        let existing = Set(videos.map { $0.url.standardizedFileURL })
-        let added = urls.filter { !existing.contains($0.standardizedFileURL) && $0.isFileURL }.map { VideoItem(url: $0) }
+        var existing = Set(videos.filter { !$0.isOriginalTrashed }.map { $0.url.standardizedFileURL })
+        let added = urls.filter { $0.isFileURL && existing.insert($0.standardizedFileURL).inserted }.map { VideoItem(url: $0) }
         guard !added.isEmpty else { return }
         videos.append(contentsOf: added)
-        if !isConverting { lastBatchSummary = nil }
-        status = "Output files will be saved next to the originals"
+        if !isConverting {
+            lastBatchSummary = nil
+            status = "Output files will be saved next to the originals"
+        }
         probeAddedFiles(added)
+    }
+
+    func isWaitingForNextRun(_ item: VideoItem) -> Bool {
+        isConverting && item.state == "Ready" && !item.isOriginalTrashed && !runVideoIDs.contains(item.id)
+    }
+
+    func enqueueForCurrentRun(_ id: UUID) {
+        guard !processControl.isCancelled,
+              let item = videos.first(where: { $0.id == id }), isWaitingForNextRun(item) else { return }
+        runVideoIDs.append(id)
+        refreshProgressMetrics()
     }
 
     private func probeAddedFiles(_ added: [VideoItem]) {
@@ -193,7 +210,7 @@ final class ConverterStore: ObservableObject {
                 if let index = self.videos.firstIndex(where: { $0.id == id }) {
                     self.videos[index].sourceDuration = meta.duration
                 }
-                if self.videos.first?.id == id {
+                if let first = self.videos.first, first.id == id, !first.isOriginalTrashed {
                     if let height = meta.height { self.sourceHeight = height }
                     if let fps = meta.frameRate { self.sourceFrameRate = fps }
                 }
@@ -210,6 +227,36 @@ final class ConverterStore: ObservableObject {
             sourceFrameRate = "—"
             lastBatchSummary = nil
             status = "Add videos to get started"
+        }
+    }
+
+    func trashFile(
+        _ url: URL,
+        for id: UUID,
+        moveToTrash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) throws {
+        guard !isConverting, let item = videos.first(where: { $0.id == id }), item.state == "Done",
+              (!item.isOriginalTrashed && item.url == url) || item.outputURL == url else {
+            throw ConversionError.message("This file is no longer available to move to the Trash.")
+        }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true || values.isSymbolicLink == true else {
+            throw ConversionError.message("The selected path is not a file.")
+        }
+        try moveToTrash(url)
+
+        let trashed = url.standardizedFileURL
+        for index in videos.indices {
+            if videos[index].url.standardizedFileURL == trashed {
+                videos[index].isOriginalTrashed = true
+            }
+            if videos[index].outputURL?.standardizedFileURL == trashed {
+                videos[index].outputURL = nil
+            }
+        }
+        if videos.first?.isOriginalTrashed == true {
+            sourceHeight = "—"
+            sourceFrameRate = "—"
         }
     }
 
@@ -275,7 +322,8 @@ final class ConverterStore: ObservableObject {
             videos[idx].conversionRemaining = ConversionTiming.estimatedRemaining(elapsed: itemElapsed, progress: videos[idx].progress)
         }
 
-        let runItems = videos.filter { !preExistingDoneIDs.contains($0.id) }
+        let runIDs = Set(runVideoIDs)
+        let runItems = videos.filter { runIDs.contains($0.id) }
         runTotalCount = runItems.count
         let completedItems = runItems.filter { $0.state == "Done" }
         runCompletedCount = completedItems.count
@@ -341,6 +389,7 @@ final class ConverterStore: ObservableObject {
     func startConversion(presentAlerts: Bool = true) -> String? {
         guard !isConverting else { return "A conversion is already running." }
         guard !videos.isEmpty else { return "Queue is empty. Add videos before starting conversion." }
+        guard hasConvertibleVideos else { return "Add original videos before starting conversion." }
         guard let ffmpeg = Self.findFFmpeg() else {
             status = "FFmpeg is missing or cannot run. Check with: ffmpeg -version"
             if presentAlerts { showError = true }
@@ -351,24 +400,16 @@ final class ConverterStore: ObservableObject {
             return status
         }
 
-        if videos.allSatisfy({ $0.state == "Done" }) {
-            preExistingDoneIDs = []
-            for i in videos.indices {
-                videos[i].state = "Ready"
-                videos[i].progress = 0
-                videos[i].outputURL = nil
-                videos[i].conversionElapsed = nil
-                videos[i].conversionRemaining = nil
-            }
-        } else {
-            preExistingDoneIDs = Set(videos.filter { $0.state == "Done" }.map(\.id))
-            for i in videos.indices where videos[i].state != "Done" {
-                videos[i].state = "Ready"
-                videos[i].progress = 0
-                videos[i].outputURL = nil
-                videos[i].conversionElapsed = nil
-                videos[i].conversionRemaining = nil
-            }
+        let available = videos.indices.filter { !videos[$0].isOriginalTrashed }
+        let unfinished = available.filter { videos[$0].state != "Done" }
+        let selected = unfinished.isEmpty ? available : unfinished
+        runVideoIDs = selected.map { videos[$0].id }
+        for index in selected {
+            videos[index].state = "Ready"
+            videos[index].progress = 0
+            videos[index].outputURL = nil
+            videos[index].conversionElapsed = nil
+            videos[index].conversionRemaining = nil
         }
 
         processControl.reset()
@@ -404,13 +445,16 @@ final class ConverterStore: ObservableObject {
                 self.conversionTask = nil
             }
 
-            while let index = self.videos.indices.first(where: { !self.preExistingDoneIDs.contains(self.videos[$0].id) && self.videos[$0].state == "Ready" }) {
+            var next = 0
+            while next < self.runVideoIDs.count {
                 while self.processControl.isPaused && !self.processControl.isCancelled {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
                 if self.processControl.isCancelled { break }
 
-                let itemID = self.videos[index].id
+                let itemID = self.runVideoIDs[next]
+                next += 1
+                guard let index = self.videos.firstIndex(where: { $0.id == itemID }) else { continue }
                 self.activeVideoID = itemID
 
                 if self.videos[index].sourceDuration == nil, let ffprobe = Self.findFFprobe() {
@@ -442,7 +486,8 @@ final class ConverterStore: ObservableObject {
                         sourceDuration: sourceDuration,
                         control: self.processControl
                     ) { [weak self] progress in
-                        guard let self, let idx = self.videos.firstIndex(where: { $0.id == itemID }) else { return }
+                        guard let self, self.activeVideoID == itemID,
+                              let idx = self.videos.firstIndex(where: { $0.id == itemID }) else { return }
                         self.videos[idx].progress = progress
                         self.refreshProgressMetrics()
                     }
@@ -471,6 +516,7 @@ final class ConverterStore: ObservableObject {
                     self.status = error.localizedDescription
                     if presentAlerts { self.showError = true }
                 }
+                self.activeVideoID = nil
                 self.refreshProgressMetrics()
             }
 
@@ -478,7 +524,9 @@ final class ConverterStore: ObservableObject {
             if self.processControl.isCancelled {
                 self.status = "Conversion cancelled"
                 self.lastBatchSummary = "Cancelled · \(ConversionTiming.format(totalTime))"
-            } else if self.videos.allSatisfy({ $0.state == "Done" }) {
+            } else if self.runCompletedCount == self.runTotalCount {
+                self.batchProgress = 1
+                self.batchRemaining = nil
                 self.status = "Done · output saved next to the source files"
                 self.lastBatchSummary = "Last run · \(ConversionTiming.format(totalTime))"
             } else {
@@ -508,7 +556,7 @@ final class ConverterStore: ObservableObject {
         // Encode beside the source, but never let FFmpeg overwrite an earlier conversion.
         let temporary = output.deletingLastPathComponent().appendingPathComponent(".reelconverter-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: temporary) }
-        var args = ["-n", "-i", input.path, "-c:v", codec == "H.265" ? "libx265" : "libx264", "-preset", encodingPreset, "-b:v", "\(Int(mbps * 1000))k", "-maxrate", "\(Int(mbps * 1250))k", "-bufsize", "\(Int(mbps * 2000))k"]
+        var args = ["-n"] + resourceMode.decoderThreadArguments() + ["-i", input.path, "-c:v", codec == "H.265" ? "libx265" : "libx264"] + resourceMode.encoderThreadArguments(codec: codec) + ["-preset", encodingPreset, "-b:v", "\(Int(mbps * 1000))k", "-maxrate", "\(Int(mbps * 1250))k", "-bufsize", "\(Int(mbps * 2000))k"]
         if codec == "H.265" { args += ["-tag:v", "hvc1"] }
         if frameRate != "Original" { args += ["-r", frameRate] }
         var filters: [String] = []
@@ -520,8 +568,9 @@ final class ConverterStore: ObservableObject {
         if !filters.isEmpty { args += ["-vf", filters.joined(separator: ",")] }
         if keepAudio { args += ["-filter:a", audioTempoFilter(playbackSpeed), "-c:a", "aac", "-b:a", "192k"] } else { args += ["-an"] }
         args += ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", temporary.path]
+        let launch = resourceMode.wrappedLaunch(executablePath: ffmpeg, arguments: args)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let process = Process(); process.executableURL = URL(fileURLWithPath: ffmpeg); process.arguments = args
+            let process = Process(); process.executableURL = launch.executableURL; process.arguments = launch.arguments
             let pipe = Pipe(); process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
             do {
                 try control.run(process, temporaryURL: temporary)
@@ -574,6 +623,13 @@ final class ConverterStore: ObservableObject {
 
     // MARK: - Agent / IPC Control API
 
+    func setResourceMode(_ mode: ResourceMode) {
+        resourceMode = mode
+        if isConverting {
+            processControl.applyResourceMode(mode)
+        }
+    }
+
     func statusDictionary() -> [String: Any] {
         [
             "version": appVersion,
@@ -588,7 +644,8 @@ final class ConverterStore: ObservableObject {
                 "resolution": resolution,
                 "speed": speed,
                 "encodingPreset": encodingPreset,
-                "keepAudio": keepAudio
+                "keepAudio": keepAudio,
+                "resourceMode": resourceMode.rawValue
             ],
             "batch": [
                 "completedCount": runCompletedCount,
@@ -604,6 +661,8 @@ final class ConverterStore: ObservableObject {
                     "path": item.url.path,
                     "fileName": item.url.lastPathComponent,
                     "state": item.state,
+                    "originalTrashed": item.isOriginalTrashed,
+                    "waitingForNextRun": isWaitingForNextRun(item),
                     "progress": item.progress,
                     "outputPath": item.outputURL?.path as Any,
                     "sourceDurationSeconds": item.sourceDuration as Any,
@@ -674,7 +733,7 @@ final class ConverterStore: ObservableObject {
     }
 
     private func applySettings(_ params: [String: Any]) -> String? {
-        let backup = (codec, bitrate, customBitrate, frameRate, customFrameRate, resolution, customResolution, speed, customSpeed, encodingPreset, keepAudio)
+        let backup = (codec, bitrate, customBitrate, frameRate, customFrameRate, resolution, customResolution, speed, customSpeed, encodingPreset, keepAudio, resourceMode)
 
         if let rawCodec = params["codec"] as? String {
             switch rawCodec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -728,17 +787,28 @@ final class ConverterStore: ObservableObject {
         if let audio = params["keepAudio"] as? Bool {
             keepAudio = audio
         }
+        if let rawResourceMode = params["resourceMode"] as? String {
+            let normalized = rawResourceMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let parsedMode = ResourceMode(rawValue: normalized) else {
+                restoreSettings(backup)
+                return "Unsupported resourceMode '\(rawResourceMode)'. Use full, balanced, or quiet."
+            }
+            resourceMode = parsedMode
+        }
 
         if validateSettings() == nil {
             let message = status
             restoreSettings(backup)
             return message
         }
+        if isConverting {
+            processControl.applyResourceMode(resourceMode)
+        }
         return nil
     }
 
-    private func restoreSettings(_ backup: (String, String, String, String, String, String, String, String, String, String, Bool)) {
-        (codec, bitrate, customBitrate, frameRate, customFrameRate, resolution, customResolution, speed, customSpeed, encodingPreset, keepAudio) = backup
+    private func restoreSettings(_ backup: (String, String, String, String, String, String, String, String, String, String, Bool, ResourceMode)) {
+        (codec, bitrate, customBitrate, frameRate, customFrameRate, resolution, customResolution, speed, customSpeed, encodingPreset, keepAudio, resourceMode) = backup
     }
 
     private func stringParam(_ value: Any?) -> String? {

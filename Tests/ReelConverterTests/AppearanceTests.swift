@@ -32,6 +32,12 @@ final class AppearanceTests: XCTestCase {
                 try bitmap.representation(using: .png, properties: [:])?.write(to: url)
             }
             XCTAssertTrue(application.keyWindow === originalKeyWindow)
+            let footerY = max(0, bitmap.pixelsHigh - 6)
+            let footerLeft = try XCTUnwrap(bitmap.colorAt(x: 12, y: footerY)?.usingColorSpace(.deviceRGB))
+            let footerInner = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 4, y: footerY)?.usingColorSpace(.deviceRGB))
+            XCTAssertEqual(footerLeft.redComponent, footerInner.redComponent, accuracy: 0.02)
+            XCTAssertEqual(footerLeft.greenComponent, footerInner.greenComponent, accuracy: 0.02)
+            XCTAssertEqual(footerLeft.blueComponent, footerInner.blueComponent, accuracy: 0.02)
             // Left margin is the page background, not a card or control.
             return try XCTUnwrap(bitmap.colorAt(x: 5, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.deviceRGB))
         }

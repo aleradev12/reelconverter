@@ -2,14 +2,15 @@
 
 **Quickly shrink a screen recording or change its playback speed on macOS.** ReelConverter is a small, native video converter for getting a recording ready to send in a chat or attach to an issue in a work tracker. Drop in a file, pick a smaller bitrate or a different speed, and convert it to MP4. No editing timeline or project setup.
 
-![ReelConverter window showing the conversion settings and file queue](Assets/Screenshot.png)
+![ReelConverter 1.3 showing Machine resources, the video list, and separate Trash buttons for the original and converted video](Assets/Screenshot.png)
 
 ## What it does
 
-- Convert several videos in one queue by dragging them into the window or clicking **+**.
-- Open a video from Finder with **Open With → ReelConverter**. This adds it to the queue; conversion starts only when you click **Convert**.
+- Convert several videos in one run. Add more while it runs and choose which ones to include.
 - Choose H.264 or H.265, bitrate, frame rate, output height, playback speed, encoding preset, and whether to keep audio.
-- Save MP4 files next to the originals. The original is left untouched; if an output name already exists, the next file gets ` (1)`, ` (2)`, and so on.
+- Use **Machine resources** to choose between **Full**, **Balanced**, and **Quiet**. Balanced uses fewer encoding threads; Quiet also runs conversions with macOS background scheduling.
+- Save MP4 files next to the originals without overwriting previous results. If a name is taken, the app adds ` (1)`, ` (2)`, and so on.
+- Move an original or a converted video to the macOS Trash from the file list. The app asks you to confirm before moving either file.
 - Follow your system appearance or switch between light and dark themes.
 
 ReelConverter is intentionally simple. It was made to compress screen recordings for sharing and to speed up or slow down clips without opening a full video editor. The goal is to keep it small; new features are only considered if they make that workflow easier without adding complexity.
@@ -42,7 +43,9 @@ ReelConverter uses [FFmpeg](https://ffmpeg.org/) and `ffprobe` but does not bund
 2. Leave the defaults or adjust the settings. For a smaller screen recording, try a lower bitrate; for a slower or faster clip, change **Playback speed**.
 3. Click **Convert**. Find the converted MP4 next to the source, or use the folder button in the queue to reveal it.
 
-Files opened while the app is running join the same queue. All files use the settings shown when each conversion begins. If you need different settings for different files, convert them in separate runs.
+Files added during a conversion wait in the list for the next run. To process a file sooner, click **Add to current run** beside it. That appends it to the running queue without interrupting the current video.
+
+After the run ends, use the Trash icon beside the original or converted filename to move just that file to the macOS Trash. Check the path in the confirmation dialog before clicking **Move to Trash**. The **×** button only removes the entry from the list; it does not touch the files.
 
 ## Build from source
 
@@ -64,6 +67,13 @@ REELCONVERTER_TEST_DIRECTORY="/Volumes/YourExternalDisk" swift test
 ```
 
 Tests create and remove their own uniquely named directories. They cover filename collisions, concurrent saves, and the exclusive-copy fallback used on ExFAT, where hard links and exclusive renames may be unavailable.
+
+## 1.3
+
+- Add files while conversion is running. They wait for the next run unless you click **Add to current run**.
+- Move the original or the converted video to Trash separately after the run ends. Each move requires confirmation.
+- Choose **Full**, **Balanced**, or **Quiet** in **Machine resources**. Changes to thread limits take effect when the next video starts. The setting is also available as `resourceMode` through MCP and the command line.
+- Fixed icon buttons so the whole highlighted area responds to clicks.
 
 ## 1.2
 

@@ -105,4 +105,33 @@ final class ConversionSessionTests: XCTestCase {
         XCTAssertFalse(process.isRunning)
         control.detach(process)
     }
+
+    func testResourceModeThreadLimitsAndLaunchWrapping() {
+        XCTAssertNil(ResourceMode.full.threadLimit(totalCores: 10))
+        XCTAssertEqual(ResourceMode.balanced.threadLimit(totalCores: 10), 5)
+        XCTAssertEqual(ResourceMode.quiet.threadLimit(totalCores: 10), 2)
+        XCTAssertEqual(ResourceMode.quiet.threadLimit(totalCores: 4), 1)
+
+        XCTAssertEqual(ResourceMode.full.encoderThreadArguments(codec: "H.265", totalCores: 10), [])
+        XCTAssertEqual(
+            ResourceMode.balanced.encoderThreadArguments(codec: "H.264", totalCores: 10),
+            ["-threads", "5"]
+        )
+        XCTAssertEqual(
+            ResourceMode.quiet.encoderThreadArguments(codec: "H.265", totalCores: 10),
+            ["-threads", "2", "-x265-params", "pools=2"]
+        )
+
+        let fullLaunch = ResourceMode.full.wrappedLaunch(executablePath: "/opt/homebrew/bin/ffmpeg", arguments: ["-version"], taskpolicyAvailable: true)
+        XCTAssertEqual(fullLaunch.executableURL.path, "/opt/homebrew/bin/ffmpeg")
+        XCTAssertEqual(fullLaunch.arguments, ["-version"])
+
+        let balancedLaunch = ResourceMode.balanced.wrappedLaunch(executablePath: "/opt/homebrew/bin/ffmpeg", arguments: ["-version"], taskpolicyAvailable: true)
+        XCTAssertEqual(balancedLaunch.executableURL.path, ResourceMode.taskpolicyPath)
+        XCTAssertEqual(balancedLaunch.arguments, ["-c", "utility", "/opt/homebrew/bin/ffmpeg", "-version"])
+
+        let quietLaunch = ResourceMode.quiet.wrappedLaunch(executablePath: "/opt/homebrew/bin/ffmpeg", arguments: ["-version"], taskpolicyAvailable: true)
+        XCTAssertEqual(quietLaunch.executableURL.path, ResourceMode.taskpolicyPath)
+        XCTAssertEqual(quietLaunch.arguments, ["-b", "/opt/homebrew/bin/ffmpeg", "-version"])
+    }
 }

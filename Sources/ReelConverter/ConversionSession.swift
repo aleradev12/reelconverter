@@ -134,6 +134,78 @@ enum ConversionTiming {
     }
 }
 
+enum ResourceMode: String, CaseIterable, Sendable {
+    case full
+    case balanced
+    case quiet
+
+    static let taskpolicyPath = "/usr/sbin/taskpolicy"
+
+    var title: String {
+        switch self {
+        case .full: "Full"
+        case .balanced: "Balanced"
+        case .quiet: "Quiet"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .full: "Default threads"
+        case .balanced: "Fewer threads"
+        case .quiet: "Background"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .full: "Uses FFmpeg's default thread count at normal priority"
+        case .balanced: "Uses fewer FFmpeg threads at utility priority"
+        case .quiet: "Uses minimal FFmpeg threads and macOS background scheduling"
+        }
+    }
+
+    func threadLimit(totalCores: Int = ProcessInfo.processInfo.activeProcessorCount) -> Int? {
+        switch self {
+        case .full: nil
+        case .balanced: max(2, totalCores / 2)
+        case .quiet: max(1, min(2, max(1, totalCores / 4)))
+        }
+    }
+
+    func decoderThreadArguments(totalCores: Int = ProcessInfo.processInfo.activeProcessorCount) -> [String] {
+        guard let threads = threadLimit(totalCores: totalCores) else { return [] }
+        return ["-threads", "\(threads)"]
+    }
+
+    func encoderThreadArguments(codec: String, totalCores: Int = ProcessInfo.processInfo.activeProcessorCount) -> [String] {
+        guard let threads = threadLimit(totalCores: totalCores) else { return [] }
+        var args = ["-threads", "\(threads)"]
+        if codec == "H.265" {
+            args += ["-x265-params", "pools=\(threads)"]
+        }
+        return args
+    }
+
+    func wrappedLaunch(
+        executablePath: String,
+        arguments: [String],
+        taskpolicyAvailable: Bool = FileManager.default.isExecutableFile(atPath: taskpolicyPath)
+    ) -> (executableURL: URL, arguments: [String]) {
+        guard taskpolicyAvailable else {
+            return (URL(fileURLWithPath: executablePath), arguments)
+        }
+        switch self {
+        case .full:
+            return (URL(fileURLWithPath: executablePath), arguments)
+        case .balanced:
+            return (URL(fileURLWithPath: Self.taskpolicyPath), ["-c", "utility", executablePath] + arguments)
+        case .quiet:
+            return (URL(fileURLWithPath: Self.taskpolicyPath), ["-b", executablePath] + arguments)
+        }
+    }
+}
+
 /// Coordinates pause, resume, and cancellation for the currently running FFmpeg process.
 final class ProcessControl: @unchecked Sendable {
     private let lock = NSLock()
@@ -264,6 +336,27 @@ final class ProcessControl: @unchecked Sendable {
         }
         if let temporaryURL {
             try? FileManager.default.removeItem(at: temporaryURL)
+        }
+    }
+
+    func applyResourceMode(_ mode: ResourceMode) {
+        lock.lock()
+        let process = currentProcess
+        lock.unlock()
+
+        guard let process, process.isRunning else { return }
+        let pid = process.processIdentifier
+        guard pid > 0, FileManager.default.isExecutableFile(atPath: ResourceMode.taskpolicyPath) else { return }
+
+        let policyFlag = mode == .quiet ? "-b" : "-B"
+        DispatchQueue.global(qos: .utility).async {
+            let policy = Process()
+            policy.executableURL = URL(fileURLWithPath: ResourceMode.taskpolicyPath)
+            policy.arguments = [policyFlag, "-p", "\(pid)"]
+            policy.standardOutput = FileHandle.nullDevice
+            policy.standardError = FileHandle.nullDevice
+            guard (try? policy.run()) != nil else { return }
+            policy.waitUntilExit()
         }
     }
 }

@@ -154,6 +154,7 @@ struct ConverterView: View {
             Image(systemName: symbol)
                 .font(.system(size: scaled(11), weight: .medium))
                 .frame(width: scaled(26), height: scaled(26))
+                .contentShape(RoundedRectangle(cornerRadius: scaled(5)))
                 .background(themePreference == value ? selectedSurface : buttonSurface)
                 .clipShape(RoundedRectangle(cornerRadius: scaled(5)))
         }
@@ -214,7 +215,38 @@ struct ConverterView: View {
                     value == "ultrafast" ? "Ultra fast" : value == "veryslow" ? "Very slow" : value.capitalized
                 }
             }
+            resourceGroup
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var resourceGroup: some View {
+        HStack(spacing: scaled(6)) {
+            ForEach(ResourceMode.allCases, id: \.self) { mode in
+                Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    store.setResourceMode(mode)
+                } label: {
+                    HStack(spacing: scaled(5)) {
+                        Text(mode.title)
+                            .font(.system(size: scaled(13), weight: .semibold))
+                        Text("· \(mode.subtitle)")
+                            .font(.system(size: scaled(11), weight: .regular))
+                            .foregroundStyle(secondaryText)
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity).frame(height: scaled(26))
+                    .contentShape(Rectangle())
+                    .background(store.resourceMode == mode ? selectedSurface : buttonSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: scaled(5)))
+                }
+                .buttonStyle(.plain)
+                .modifier(SettingHover())
+                .help(mode.helpText)
+                .accessibilityLabel("Machine resources: \(mode.title)")
+                .accessibilityValue(store.resourceMode == mode ? "Selected" : "")
+            }
+        }
+        .configFrame("Machine resources", icon: "cpu", height: 52, scale: uiScale)
     }
 
     private var audioGroup: some View {
@@ -290,13 +322,20 @@ struct ConverterView: View {
                 Text("Files").font(.system(size: scaled(20), weight: .semibold))
                 Text("\(store.videos.count)").font(.system(size: scaled(12))).foregroundStyle(ink(0.4))
                 Spacer()
-                Button("Clear queue") { store.clearQueue() }
-                    .buttonStyle(.plain).font(.system(size: scaled(11))).foregroundStyle(ink(0.6))
-                    .padding(scaled(6)).modifier(SettingHover())
-                    .disabled(store.videos.isEmpty || store.isConverting)
+                Button { store.clearQueue() } label: {
+                    Text("Clear queue")
+                        .font(.system(size: scaled(11))).foregroundStyle(ink(0.6))
+                        .padding(scaled(6))
+                        .contentShape(RoundedRectangle(cornerRadius: scaled(6)))
+                }
+                .buttonStyle(.plain)
+                .modifier(SettingHover())
+                .disabled(store.videos.isEmpty || store.isConverting)
                 Button { pickFiles() } label: {
                     Image(systemName: "plus").font(.system(size: scaled(12), weight: .semibold))
-                        .frame(width: scaled(30), height: scaled(30)).background(ink(0.07))
+                        .frame(width: scaled(30), height: scaled(30))
+                        .contentShape(RoundedRectangle(cornerRadius: scaled(6)))
+                        .background(ink(0.07))
                         .clipShape(RoundedRectangle(cornerRadius: scaled(6)))
                 }.buttonStyle(.plain).modifier(SettingHover()).help("Add videos")
             }
@@ -305,7 +344,7 @@ struct ConverterView: View {
                 ScrollView { fileList.padding(.bottom, scaled(8)) }
                     .scrollIndicators(.hidden)
                     .frame(maxHeight: .infinity)
-                    .overlay(alignment: .bottom) { LinearGradient(colors: [Color.clear, pageBackground.opacity(0.92)], startPoint: .top, endPoint: .bottom).frame(height: scaled(42)).allowsHitTesting(false) }
+                    .overlay(alignment: .bottom) { LinearGradient(colors: [Color.clear, pageBackground.opacity(0.92)], startPoint: .top, endPoint: .bottom).frame(height: scaled(16)).allowsHitTesting(false) }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -317,7 +356,7 @@ struct ConverterView: View {
                 Text("Drop videos anywhere in this window").font(.system(size: scaled(16), weight: .medium))
                 Text("or click to choose files  ·  MP4, MOV, MKV, AVI, M4V").font(.system(size: scaled(12))).foregroundStyle(ink(0.48))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).background(isHovering || isDropHover ? ink(0.07) : faintSurface)
+            .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle()).background(isHovering || isDropHover ? ink(0.07) : faintSurface)
             .clipShape(RoundedRectangle(cornerRadius: scaled(10))).overlay(RoundedRectangle(cornerRadius: scaled(10)).strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 5])).foregroundStyle(isHovering || isDropHover ? Color.orange : borderColor))
         }.buttonStyle(.plain).frame(maxWidth: .infinity, maxHeight: .infinity).onHover { isDropHover = $0 }
     }
@@ -328,31 +367,58 @@ struct ConverterView: View {
                 HStack(spacing: scaled(12)) {
                     Image(systemName: "play.rectangle").font(.system(size: scaled(18))).foregroundStyle(Color(red: 0.95, green: 0.49, blue: 0.35))
                     VStack(alignment: .leading, spacing: scaled(5)) {
-                        Text(item.url.lastPathComponent).font(.system(size: scaled(13), weight: .medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: scaled(6)) {
+                            Text(item.url.lastPathComponent).font(.system(size: scaled(13), weight: .medium)).lineLimit(1).truncationMode(.middle)
+                            if !item.isOriginalTrashed {
+                                fileActionButton("folder", title: "Reveal original in Finder") { revealInFinder(item.url) }
+                                if item.state == "Done", !store.isConverting {
+                                    fileActionButton("trash", title: "Move original to Trash") {
+                                        confirmTrash(item.url, for: item.id, kind: "original video")
+                                    }
+                                }
+                            }
+                        }
                         Text(originalMetadataLine(for: item))
-                            .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(ink(0.45))
+                            .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
                         if let output = item.outputURL {
                             HStack(spacing: scaled(6)) {
                                 Text(output.lastPathComponent).font(.system(size: scaled(12), weight: .medium)).lineLimit(1).truncationMode(.middle)
-                                Button { revealInFinder(output) } label: { Image(systemName: "folder.badge.plus").font(.system(size: scaled(13))).frame(width: scaled(24), height: scaled(24)) }.buttonStyle(.plain).modifier(FolderHover()).help("Reveal converted video in Finder")
+                                fileActionButton("folder.badge.plus", title: "Reveal converted video in Finder") { revealInFinder(output) }
+                                if !store.isConverting {
+                                    fileActionButton("trash", title: "Move converted video to Trash") {
+                                        confirmTrash(output, for: item.id, kind: "converted video")
+                                    }
+                                }
                             }
                             Text(convertedMetadataLine(for: item, output: output))
-                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(ink(0.45))
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
                         } else if item.state == "Converting…" || item.state == "Paused" {
                             ProgressView(value: item.progress).tint(Color(red: 0.95, green: 0.49, blue: 0.35)).frame(maxWidth: scaled(220))
                             Text(activeItemTimingLine(for: item))
                                 .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
+                        } else if store.isWaitingForNextRun(item) {
+                            HStack(spacing: scaled(8)) {
+                                Text("For next run").foregroundStyle(secondaryText)
+                                Button { store.enqueueForCurrentRun(item.id) } label: {
+                                    Label("Add to current run", systemImage: "plus")
+                                }
+                                .disabled(store.processControl.isCancelled)
+                            }
+                            .font(.system(size: scaled(11)))
                         } else {
                             Text(inactiveItemStatusLine(for: item))
-                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(ink(0.45))
+                                .font(.system(size: scaled(11))).monospacedDigit().foregroundStyle(secondaryText)
                         }
                     }
                     Spacer(minLength: 8)
-                    Button { revealInFinder(item.url) } label: { Image(systemName: "folder").font(.system(size: scaled(15))).frame(width: scaled(34), height: scaled(34)) }.buttonStyle(.plain).modifier(FolderHover()).help("Reveal original in Finder")
                     if !store.isConverting {
                         Button { store.removeVideo(at: index) } label: {
-                            Image(systemName: "xmark").font(.system(size: scaled(10))).padding(scaled(8))
+                            Image(systemName: "xmark")
+                                .font(.system(size: scaled(10)))
+                                .padding(scaled(8))
+                                .contentShape(Rectangle())
                         }.buttonStyle(.plain).foregroundStyle(ink(0.4))
+                            .help("Remove from list").accessibilityLabel("Remove from list")
                     }
                 }.padding(.horizontal, scaled(14)).padding(.vertical, scaled(12))
                 if index != store.videos.count - 1 { Divider().overlay(ink(0.07)) }
@@ -360,7 +426,18 @@ struct ConverterView: View {
         }.background(faintSurface).clipShape(RoundedRectangle(cornerRadius: scaled(9)))
     }
 
+    private func fileActionButton(_ icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: scaled(13)))
+                .frame(width: scaled(28), height: scaled(28))
+                .contentShape(RoundedRectangle(cornerRadius: scaled(6)))
+        }
+        .buttonStyle(.plain).modifier(FolderHover()).help(title).accessibilityLabel(title)
+    }
+
     private func originalMetadataLine(for item: VideoItem) -> String {
+        if item.isOriginalTrashed { return "Original in Trash" }
         if let duration = item.sourceDuration, duration > 0 {
             return "Original · \(store.formattedSize(item.url)) · \(ConversionTiming.format(duration))"
         }
@@ -382,6 +459,8 @@ struct ConverterView: View {
     }
 
     private func inactiveItemStatusLine(for item: VideoItem) -> String {
+        if item.state == "Done" { return "Converted video in Trash" }
+        if store.isConverting, item.state == "Ready", !item.isOriginalTrashed { return "Queued" }
         if item.state == "Cancelled", let elapsed = item.conversionElapsed {
             return "Cancelled · \(ConversionTiming.format(elapsed))"
         }
@@ -444,16 +523,18 @@ struct ConverterView: View {
                     Button { store.startConversion() } label: {
                         Text("Convert").font(.system(size: scaled(14), weight: .semibold))
                             .padding(.horizontal, scaled(25)).frame(height: scaled(48))
+                            .contentShape(RoundedRectangle(cornerRadius: scaled(9)))
                             .background(convertButtonColor)
                             .clipShape(RoundedRectangle(cornerRadius: scaled(9)))
-                            .shadow(color: isConvertHover && !store.videos.isEmpty ? Color(red: 0.95, green: 0.36, blue: 0.25).opacity(0.34) : .clear, radius: scaled(8), y: scaled(2))
+                            .shadow(color: isConvertHover && store.hasConvertibleVideos ? Color(red: 0.95, green: 0.36, blue: 0.25).opacity(0.34) : .clear, radius: scaled(8), y: scaled(2))
                     }.buttonStyle(.plain)
                         .onHover { isConvertHover = $0 }
-                        .help(store.videos.isEmpty ? "Add videos to enable conversion" : "Convert queued videos")
-                        .disabled(store.videos.isEmpty || !store.dependenciesAvailable)
+                        .help(store.hasConvertibleVideos ? "Convert queued videos" : "Add videos to enable conversion")
+                        .disabled(!store.hasConvertibleVideos || !store.dependenciesAvailable)
                 }
             }
         }
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, scaled(24)).padding(.top, scaled(10)).padding(.bottom, scaled(8))
         .background {
             ZStack(alignment: .bottom) {
@@ -523,7 +604,7 @@ struct ConverterView: View {
     }
 
     private var convertButtonColor: Color {
-        if store.videos.isEmpty { return ink(0.12) }
+        if !store.hasConvertibleVideos { return ink(0.12) }
         return isConvertHover ? Color(red: 0.98, green: 0.43, blue: 0.31) : Color(red: 0.88, green: 0.32, blue: 0.21)
     }
 
@@ -536,9 +617,31 @@ struct ConverterView: View {
     }
 
     private func pickFiles() {
+        guard let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
-        if panel.runModal() == .OK { store.addFiles(panel.urls) }
+        panel.beginSheetModal(for: window) { if $0 == .OK { store.addFiles(panel.urls) } }
+    }
+
+    private func confirmTrash(_ url: URL, for id: UUID, kind: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move \(kind) to Trash?"
+        alert.informativeText = "This will move the file to the macOS Trash:\n\n\(url.path)"
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        let move = alert.addButton(withTitle: "Move to Trash")
+        move.keyEquivalent = ""
+        move.hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do {
+            try store.trashFile(url, for: id)
+        } catch {
+            let failure = NSAlert()
+            failure.alertStyle = .warning
+            failure.messageText = "Could not move file to Trash"
+            failure.informativeText = error.localizedDescription
+            failure.runModal()
+        }
     }
 
     private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -646,6 +749,7 @@ private struct SettingHover: ViewModifier {
     @State private var hovering = false
     func body(content: Content) -> some View {
         content
+            .contentShape(RoundedRectangle(cornerRadius: 6))
             .background(hovering ? (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.07)) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .onHover { hovering = $0 }
@@ -657,6 +761,7 @@ private struct FolderHover: ViewModifier {
     @State private var hovering = false
     func body(content: Content) -> some View {
         content
+            .contentShape(RoundedRectangle(cornerRadius: 6))
             .background(hovering ? (colorScheme == .dark ? Color.white.opacity(0.15) : Color.black.opacity(0.10)) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .onHover { hovering = $0 }

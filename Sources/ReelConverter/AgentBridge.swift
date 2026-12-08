@@ -55,6 +55,11 @@ enum ReelConverterTools {
                     "keepAudio": [
                         "type": "boolean",
                         "description": "Whether to preserve and speed-adjust audio."
+                    ],
+                    "resourceMode": [
+                        "type": "string",
+                        "enum": ["full", "balanced", "quiet"],
+                        "description": "Machine resources: 'full' (default thread count), 'balanced' (fewer threads at utility priority), or 'quiet' (minimal threads with macOS background scheduling). Thread limits take effect when the next video starts."
                     ]
                 ],
                 "additionalProperties": false
@@ -62,7 +67,7 @@ enum ReelConverterTools {
         ],
         [
             "name": "manage_queue",
-            "description": "Add, remove, replace, or clear video files in the ReelConverter queue.",
+            "description": "Add, remove, replace, or clear files in ReelConverter. Files added during a run wait for the next run unless queued from the app.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
